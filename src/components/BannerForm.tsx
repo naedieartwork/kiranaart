@@ -1,12 +1,21 @@
-import React, { useRef, useState } from 'react';
-import { ArrowLeft, CheckCircle2, ImagePlus, Trash2, Upload } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { ArrowLeft, CheckCircle2, ImagePlus, Loader2, Trash2, Upload } from 'lucide-react';
+import {
+  isBase64DataImageUrl,
+  isSupabaseConfigured,
+  isTemporaryBlobUrl,
+  uploadImageToKiranaMedia,
+} from '../services/supabaseClient';
 import {
   BANNER_CATEGORIES,
   BannerCategory,
   EventBannerSlide,
   EventBannerSlideInput,
 } from '../types/catalog';
-import { formatFileSize } from '../utils/imageCompression';
+import {
+  convertDataImageUrlToWebPBlob,
+  formatFileSize,
+} from '../utils/imageCompression';
 import { ImageCropModal } from './ImageCropModal';
 import { ResilientImage } from './ResilientImage';
 
@@ -24,6 +33,7 @@ export const BannerForm: React.FC<BannerFormProps> = ({
   onSave,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const createdObjectUrlsRef = useRef<Set<string>>(new Set());
 
   const [category, setCategory] = useState<BannerCategory>(
     initialSlide?.category ?? 'Pameran'
@@ -34,11 +44,28 @@ export const BannerForm: React.FC<BannerFormProps> = ({
     initialSlide?.locationOrDate ?? ''
   );
   const [imageUrl, setImageUrl] = useState(initialSlide?.imageUrl ?? '');
+  const [pendingImageBlob, setPendingImageBlob] = useState<Blob | null>(null);
   const [isActive, setIsActive] = useState<boolean>(initialSlide?.isActive ?? true);
 
   const [pendingCropFile, setPendingCropFile] = useState<File | null>(null);
   const [compressionNote, setCompressionNote] = useState<string>('');
+  const [isUploadingBanner, setIsUploadingBanner] = useState(false);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    const urlSet = createdObjectUrlsRef.current;
+    return () => {
+      urlSet.forEach((url) => URL.revokeObjectURL(url));
+      urlSet.clear();
+    };
+  }, []);
+
+  const revokePreviewUrlIfOwned = (url: string) => {
+    if (createdObjectUrlsRef.current.has(url)) {
+      URL.revokeObjectURL(url);
+      createdObjectUrlsRef.current.delete(url);
+    }
+  };
 
   const handleFileSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -53,8 +80,10 @@ export const BannerForm: React.FC<BannerFormProps> = ({
     setPendingCropFile(file);
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSaving || isUploadingBanner) return;
+
     if (!title.trim()) {
       setError('Judul slide banner wajib diisi.');
       return;
@@ -63,20 +92,63 @@ export const BannerForm: React.FC<BannerFormProps> = ({
       setError('Deskripsi singkat 1–2 baris wajib diisi.');
       return;
     }
-    if (!imageUrl.trim()) {
+
+    let finalImageUrl = imageUrl.trim();
+    if (!finalImageUrl && !pendingImageBlob) {
       setError('Mohon unggah foto dokumentasi atau acara terlebih dahulu.');
       return;
     }
 
-    onSave({
+    // Unggah foto baru (atau konversi foto base64 lama) ke Supabase Storage "kirana-media"
+    if (pendingImageBlob || isBase64DataImageUrl(finalImageUrl)) {
+      if (!isSupabaseConfigured) {
+        setError(
+          'Konfigurasi Supabase belum aktif. Upload foto banner membutuhkan bucket Storage kirana-media.'
+        );
+        return;
+      }
+
+      setIsUploadingBanner(true);
+      setError('');
+      try {
+        const blobToUpload = pendingImageBlob
+          ? pendingImageBlob
+          : await convertDataImageUrlToWebPBlob(finalImageUrl, 1080, 0.82);
+
+        const publicUrl = await uploadImageToKiranaMedia(blobToUpload, 'banners');
+        revokePreviewUrlIfOwned(finalImageUrl);
+        finalImageUrl = publicUrl;
+        setImageUrl(publicUrl);
+        setPendingImageBlob(null);
+      } catch (err: unknown) {
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'Gagal mengunggah foto banner ke bucket kirana-media.';
+        setError(message);
+        setIsUploadingBanner(false);
+        return;
+      } finally {
+        setIsUploadingBanner(false);
+      }
+    }
+
+    if (!finalImageUrl || isTemporaryBlobUrl(finalImageUrl) || isBase64DataImageUrl(finalImageUrl)) {
+      setError('URL publik foto banner belum valid. Silakan pilih ulang foto dan simpan.');
+      return;
+    }
+
+    await onSave({
       category,
       title: title.trim(),
       description: description.trim(),
       locationOrDate: locationOrDate.trim(),
-      imageUrl: imageUrl.trim(),
+      imageUrl: finalImageUrl,
       isActive,
     });
   };
+
+  const isBusy = isSaving || isUploadingBanner;
 
   return (
     <>
@@ -84,8 +156,9 @@ export const BannerForm: React.FC<BannerFormProps> = ({
         <div className="flex items-center justify-between gap-3 pb-3 border-b border-white/[0.08]">
           <button
             type="button"
+            disabled={isBusy}
             onClick={onCancel}
-            className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-300 hover:text-[#38BDF8] transition-colors"
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-300 hover:text-[#38BDF8] disabled:opacity-50 transition-colors"
           >
             <ArrowLeft className="w-4 h-4" />
             <span>Kembali ke Daftar Banner</span>
@@ -107,6 +180,7 @@ export const BannerForm: React.FC<BannerFormProps> = ({
                 <button
                   key={cat}
                   type="button"
+                  disabled={isBusy}
                   onClick={() => setCategory(cat)}
                   className={`h-10 px-2.5 rounded-lg border text-xs font-semibold transition-colors truncate ${
                     selected
@@ -121,14 +195,14 @@ export const BannerForm: React.FC<BannerFormProps> = ({
           </div>
         </div>
 
-        {/* Photo Upload with Crop & Compression */}
+        {/* Photo Upload with Crop, WebP Compression & Storage Upload */}
         <div className="space-y-2">
           <div className="flex items-center justify-between gap-2">
             <label className="block text-xs font-medium text-slate-200">
               Foto Acara / Pameran / Workshop <span className="text-rose-400">*</span>
             </label>
             <span className="text-[11px] text-slate-400">
-              Rasio ideal 16:9 · Otomatis dikompres
+              Rasio ideal 16:9 · Otomatis WebP &amp; Storage
             </span>
           </div>
 
@@ -164,20 +238,24 @@ export const BannerForm: React.FC<BannerFormProps> = ({
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
+                    disabled={isBusy}
                     onClick={() => fileInputRef.current?.click()}
-                    className="h-8 px-3 rounded-lg bg-[#161D2B] hover:bg-[#1F293D] border border-white/10 text-xs font-medium text-slate-200 inline-flex items-center gap-1.5"
+                    className="h-8 px-3 rounded-lg bg-[#161D2B] hover:bg-[#1F293D] disabled:opacity-50 border border-white/10 text-xs font-medium text-slate-200 inline-flex items-center gap-1.5"
                   >
                     <Upload className="w-3.5 h-3.5 text-[#38BDF8]" />
                     <span>Ganti Foto</span>
                   </button>
                   <button
                     type="button"
+                    disabled={isBusy}
                     onClick={() => {
+                      revokePreviewUrlIfOwned(imageUrl);
                       setImageUrl('');
+                      setPendingImageBlob(null);
                       setCompressionNote('');
                     }}
                     aria-label="Hapus foto slide"
-                    className="h-8 px-2.5 rounded-lg bg-[#161D2B] hover:bg-rose-500/20 border border-white/10 hover:border-rose-500/40 text-slate-300 hover:text-rose-300 inline-flex items-center gap-1 text-xs"
+                    className="h-8 px-2.5 rounded-lg bg-[#161D2B] hover:bg-rose-500/20 disabled:opacity-50 border border-white/10 hover:border-rose-500/40 text-slate-300 hover:text-rose-300 inline-flex items-center gap-1 text-xs"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
@@ -187,8 +265,9 @@ export const BannerForm: React.FC<BannerFormProps> = ({
           ) : (
             <button
               type="button"
+              disabled={isBusy}
               onClick={() => fileInputRef.current?.click()}
-              className="w-full py-8 px-4 rounded-xl bg-[#0B0E14]/80 hover:bg-[#101622] border border-dashed border-white/20 hover:border-[#38BDF8]/60 flex flex-col items-center justify-center gap-2 text-center transition-colors"
+              className="w-full py-8 px-4 rounded-xl bg-[#0B0E14]/80 hover:bg-[#101622] disabled:opacity-50 border border-dashed border-white/20 hover:border-[#38BDF8]/60 flex flex-col items-center justify-center gap-2 text-center transition-colors"
             >
               <div className="w-10 h-10 rounded-full bg-[#38BDF8]/15 border border-[#38BDF8]/30 text-[#38BDF8] flex items-center justify-center">
                 <ImagePlus className="w-5 h-5" />
@@ -197,7 +276,7 @@ export const BannerForm: React.FC<BannerFormProps> = ({
                 Pilih Foto dari Perangkat
               </span>
               <span className="text-[11px] text-slate-400">
-                Akan melewati potong bingkai (16:9 / Bebas) &amp; optimasi ukuran otomatis
+                Akan dipotong (16:9 / Bebas), dikompres WebP, lalu diunggah ke Supabase Storage
               </span>
             </button>
           )}
@@ -212,6 +291,7 @@ export const BannerForm: React.FC<BannerFormProps> = ({
             id="banner-title"
             type="text"
             required
+            disabled={isBusy}
             value={title}
             onChange={(e) => {
               setTitle(e.target.value);
@@ -234,6 +314,7 @@ export const BannerForm: React.FC<BannerFormProps> = ({
             id="banner-desc"
             rows={2}
             required
+            disabled={isBusy}
             value={description}
             onChange={(e) => {
               setDescription(e.target.value);
@@ -255,6 +336,7 @@ export const BannerForm: React.FC<BannerFormProps> = ({
           <input
             id="banner-loc"
             type="text"
+            disabled={isBusy}
             value={locationOrDate}
             onChange={(e) => setLocationOrDate(e.target.value)}
             placeholder="Contoh: Perumnas. Green Village Blok E9 Perbutulan Sumber, Kab. Cirebon"
@@ -266,6 +348,7 @@ export const BannerForm: React.FC<BannerFormProps> = ({
         <label className="flex items-center gap-2.5 p-3 rounded-xl bg-[#0B0E14]/75 border border-white/[0.08] cursor-pointer select-none">
           <input
             type="checkbox"
+            disabled={isBusy}
             checked={isActive}
             onChange={(e) => setIsActive(e.target.checked)}
             className="w-4 h-4 accent-[#38BDF8] rounded"
@@ -289,7 +372,7 @@ export const BannerForm: React.FC<BannerFormProps> = ({
         <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-white/[0.08]">
           <button
             type="button"
-            disabled={isSaving}
+            disabled={isBusy}
             onClick={onCancel}
             className="h-10 px-4 rounded-lg bg-[#161D2B] hover:bg-[#1F293D] disabled:opacity-50 text-xs sm:text-sm font-medium text-slate-300"
           >
@@ -297,14 +380,24 @@ export const BannerForm: React.FC<BannerFormProps> = ({
           </button>
           <button
             type="submit"
-            disabled={isSaving}
-            className="h-10 px-5 rounded-lg bg-[#D4AF37] hover:bg-[#E5C158] disabled:opacity-60 text-[#0B0E14] text-xs sm:text-sm font-bold"
+            disabled={isBusy}
+            className="h-10 px-5 rounded-lg bg-[#D4AF37] hover:bg-[#E5C158] disabled:opacity-60 text-[#0B0E14] text-xs sm:text-sm font-bold inline-flex items-center gap-2"
           >
-            {isSaving
-              ? 'Menyimpan...'
-              : initialSlide
-              ? 'Simpan Perubahan'
-              : 'Simpan Slide Banner'}
+            {isUploadingBanner ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>Mengunggah Foto...</span>
+              </>
+            ) : isSaving ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>Menyimpan...</span>
+              </>
+            ) : initialSlide ? (
+              <span>Simpan Perubahan</span>
+            ) : (
+              <span>Simpan Slide Banner</span>
+            )}
           </button>
         </div>
       </form>
@@ -315,9 +408,12 @@ export const BannerForm: React.FC<BannerFormProps> = ({
         title="Sesuaikan & Potong Foto Banner"
         onCancel={() => setPendingCropFile(null)}
         onComplete={(result) => {
-          setImageUrl(result.dataUrl);
+          revokePreviewUrlIfOwned(imageUrl);
+          createdObjectUrlsRef.current.add(result.previewUrl);
+          setImageUrl(result.previewUrl);
+          setPendingImageBlob(result.blob);
           setCompressionNote(
-            `Ukuran dioptimalkan: ${formatFileSize(result.originalSize)} -> ${formatFileSize(
+            `Siap diunggah (WebP): ${formatFileSize(result.originalSize)} -> ${formatFileSize(
               result.compressedSize
             )}`
           );

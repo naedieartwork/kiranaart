@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -16,7 +16,12 @@ import {
   X,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
-import { isSupabaseConfigured, supabase } from '../services/supabaseClient';
+import {
+  isBase64DataImageUrl,
+  isSupabaseConfigured,
+  isTemporaryBlobUrl,
+  uploadImageToKiranaMedia,
+} from '../services/supabaseClient';
 import {
   AvailabilityType,
   MAX_PRODUCT_IMAGES,
@@ -31,8 +36,8 @@ import { slugifyCategory } from '../utils/categoryHelpers';
 import { createId, formatRupiah } from '../utils/formatters';
 import {
   CompressedImageResult,
-  blobToDataUrl,
   compressImageToWebP,
+  convertDataImageUrlToWebPBlob,
   formatFileSize,
 } from '../utils/imageCompression';
 import { getLowestVariantPrice, normalizeProductVariants } from '../utils/variantHelpers';
@@ -62,40 +67,6 @@ const SLOT_LABELS = [
   'Foto 5 · Tambahan',
 ] as const;
 
-async function uploadWebPBlobToKiranaMedia(
-  blob: Blob,
-  folder: 'products' | 'variants',
-  prefix: string
-): Promise<string> {
-  const mimeType = blob.type === 'image/jpeg' ? 'image/jpeg' : 'image/webp';
-  const ext = mimeType === 'image/webp' ? 'webp' : 'jpg';
-  const filePath = `${folder}/${createId(prefix)}.${ext}`;
-
-  const { error: uploadError } = await supabase.storage
-    .from('kirana-media')
-    .upload(filePath, blob, {
-      contentType: mimeType,
-      cacheControl: '31536000',
-      upsert: false,
-    });
-
-  if (uploadError) {
-    throw new Error(
-      uploadError.message || 'Gagal mengunggah foto ke bucket kirana-media.'
-    );
-  }
-
-  const { data: publicUrlData } = supabase.storage
-    .from('kirana-media')
-    .getPublicUrl(filePath);
-
-  if (!publicUrlData?.publicUrl) {
-    throw new Error('URL publik foto tidak tersedia setelah proses unggah.');
-  }
-
-  return publicUrlData.publicUrl;
-}
-
 export const ProductForm: React.FC<ProductFormProps> = ({
   initialProduct,
   isSaving = false,
@@ -106,6 +77,7 @@ export const ProductForm: React.FC<ProductFormProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const variantFileInputRef = useRef<HTMLInputElement | null>(null);
   const pendingUploadVariantIdRef = useRef<string | null>(null);
+  const createdObjectUrlsRef = useRef<Set<string>>(new Set());
 
   const categoryOptions = useMemo(() => {
     const baseList =
@@ -225,6 +197,21 @@ export const ProductForm: React.FC<ProductFormProps> = ({
   const filledCount = imageSlots.filter((url) => url.trim().length > 0).length;
   const isMaxReached = filledCount >= MAX_PRODUCT_IMAGES;
 
+  useEffect(() => {
+    const urlSet = createdObjectUrlsRef.current;
+    return () => {
+      urlSet.forEach((url) => URL.revokeObjectURL(url));
+      urlSet.clear();
+    };
+  }, []);
+
+  const revokeObjectUrlIfOwned = (url: string) => {
+    if (createdObjectUrlsRef.current.has(url)) {
+      URL.revokeObjectURL(url);
+      createdObjectUrlsRef.current.delete(url);
+    }
+  };
+
   const triggerSlotPicker = (slotIndex: number) => {
     // Jika slot kosong dan kuota 5 foto sudah tercapai, cegah penambahan foto ke-6
     if (!imageSlots[slotIndex]?.trim() && isMaxReached) {
@@ -298,12 +285,13 @@ export const ProductForm: React.FC<ProductFormProps> = ({
       const compressedEntries = await Promise.all(
         filesToCompress.map(async (file, idx) => {
           const webpBlob = await compressImageToWebP(file, 1080, 0.82);
-          const previewDataUrl = await blobToDataUrl(webpBlob);
+          const previewBlobUrl = URL.createObjectURL(webpBlob);
+          createdObjectUrlsRef.current.add(previewBlobUrl);
           return {
             slotIndex: slotsToFill[idx],
             file,
             blob: webpBlob,
-            previewDataUrl,
+            previewBlobUrl,
             mimeType: (webpBlob.type === 'image/jpeg' ? 'image/jpeg' : 'image/webp') as
               | 'image/webp'
               | 'image/jpeg',
@@ -314,7 +302,8 @@ export const ProductForm: React.FC<ProductFormProps> = ({
       setImageSlots((prev) => {
         const next = [...prev];
         compressedEntries.forEach((entry) => {
-          next[entry.slotIndex] = entry.previewDataUrl;
+          revokeObjectUrlIfOwned(next[entry.slotIndex] ?? '');
+          next[entry.slotIndex] = entry.previewBlobUrl;
         });
         return next;
       });
@@ -360,9 +349,12 @@ export const ProductForm: React.FC<ProductFormProps> = ({
     if (!pendingCrop) return;
     const { slotIndex, file } = pendingCrop;
 
+    createdObjectUrlsRef.current.add(result.previewUrl);
+
     setImageSlots((prev) => {
       const next = [...prev];
-      next[slotIndex] = result.dataUrl;
+      revokeObjectUrlIfOwned(next[slotIndex] ?? '');
+      next[slotIndex] = result.previewUrl;
       return next;
     });
     setSlotFiles((prev) => {
@@ -394,6 +386,7 @@ export const ProductForm: React.FC<ProductFormProps> = ({
   const handleRemoveSlot = (slotIndex: number) => {
     setImageSlots((prev) => {
       const next = [...prev];
+      revokeObjectUrlIfOwned(next[slotIndex] ?? '');
       next[slotIndex] = '';
       return next;
     });
@@ -418,6 +411,7 @@ export const ProductForm: React.FC<ProductFormProps> = ({
   const handleSlotUrlChange = (slotIndex: number, value: string) => {
     setImageSlots((prev) => {
       const next = [...prev];
+      revokeObjectUrlIfOwned(next[slotIndex] ?? '');
       next[slotIndex] = value;
       return next;
     });
@@ -520,19 +514,22 @@ export const ProductForm: React.FC<ProductFormProps> = ({
     setVariantImageError('');
 
     try {
+      if (!isSupabaseConfigured) {
+        throw new Error(
+          'Konfigurasi Supabase belum aktif. Unggah foto varian membutuhkan bucket Storage kirana-media.'
+        );
+      }
+
       const webpBlob = await compressImageToWebP(file, 1080, 0.82);
+      const publicUrl = await uploadImageToKiranaMedia(webpBlob, 'variants');
 
-      const resolvedUrl = isSupabaseConfigured
-        ? await uploadWebPBlobToKiranaMedia(webpBlob, 'variants', 'varimg')
-        : await blobToDataUrl(webpBlob);
-
-      handleUpdateVariantField(targetVariantId, 'image_url', resolvedUrl);
+      handleUpdateVariantField(targetVariantId, 'image_url', publicUrl);
       setActiveVariantPickerId(null);
     } catch (err: unknown) {
       const message =
         err instanceof Error
           ? err.message
-          : 'Gagal memproses atau mengunggah foto varian.';
+          : 'Gagal memproses atau mengunggah foto varian ke Storage.';
       setVariantImageError(message);
     } finally {
       setUploadingVariantId(null);
@@ -613,7 +610,7 @@ export const ProductForm: React.FC<ProductFormProps> = ({
     let finalSlots = [...imageSlots];
     let finalVariants = cleanedVariants;
 
-    // Unggah semua foto baru secara paralel (Promise.all) ke bucket kirana-media sebagai WebP
+    // 1. Kumpulkan semua foto baru (slotBlobs) & data:image lama yang perlu diunggah paralel ke kirana-media
     const pendingUploads = finalSlots
       .map((previewUrl, idx) => ({
         idx,
@@ -625,47 +622,84 @@ export const ProductForm: React.FC<ProductFormProps> = ({
           item.previewUrl.length > 0 && item.blob !== null
       );
 
-    if (isSupabaseConfigured && pendingUploads.length > 0) {
+    const legacyBase64Set = new Set<string>();
+    finalSlots.forEach((url, idx) => {
+      const trimmed = url.trim();
+      if (slotBlobs[idx] === null && isBase64DataImageUrl(trimmed)) {
+        legacyBase64Set.add(trimmed);
+      }
+    });
+    cleanedVariants.forEach((variant) => {
+      const imgUrl = variant.image_url?.trim() || '';
+      if (isBase64DataImageUrl(imgUrl)) {
+        legacyBase64Set.add(imgUrl);
+      }
+    });
+
+    if (pendingUploads.length > 0 || legacyBase64Set.size > 0) {
+      if (!isSupabaseConfigured) {
+        setError(
+          'Konfigurasi Supabase belum aktif. Foto produk harus diunggah ke bucket Storage kirana-media (tidak lagi disimpan sebagai base64).'
+        );
+        return;
+      }
+
       setIsUploadingSlots(true);
       try {
-        const uploadedResults = await Promise.all(
-          pendingUploads.map(async (item) => {
-            const publicUrl = await uploadWebPBlobToKiranaMedia(
-              item.blob,
-              'products',
-              'prodimg'
-            );
-            return {
-              idx: item.idx,
-              previewUrl: item.previewUrl,
-              publicUrl,
-            };
-          })
-        );
+        const [uploadedSlots, uploadedLegacyList] = await Promise.all([
+          Promise.all(
+            pendingUploads.map(async (item) => {
+              const publicUrl = await uploadImageToKiranaMedia(item.blob, 'products');
+              return {
+                idx: item.idx,
+                previewUrl: item.previewUrl,
+                publicUrl,
+              };
+            })
+          ),
+          Promise.all(
+            Array.from(legacyBase64Set).map(async (legacyUrl) => {
+              const webpBlob = await convertDataImageUrlToWebPBlob(legacyUrl, 1080, 0.82);
+              const publicUrl = await uploadImageToKiranaMedia(webpBlob, 'products');
+              return { legacyUrl, publicUrl };
+            })
+          ),
+        ]);
 
         const urlMap = new Map<string, string>();
-        uploadedResults.forEach(({ idx, previewUrl, publicUrl }) => {
+        uploadedSlots.forEach(({ idx, previewUrl, publicUrl }) => {
+          revokeObjectUrlIfOwned(previewUrl);
           finalSlots[idx] = publicUrl;
           urlMap.set(previewUrl, publicUrl);
+        });
+
+        uploadedLegacyList.forEach(({ legacyUrl, publicUrl }) => {
+          urlMap.set(legacyUrl, publicUrl);
+        });
+
+        finalSlots = finalSlots.map((url) => {
+          const trimmed = url.trim();
+          return urlMap.get(trimmed) ?? trimmed;
         });
 
         // Sinkronkan state lokal agar jika simpan ke DB gagal & dicoba ulang, foto tidak perlu diunggah ulang
         setImageSlots(finalSlots);
         setSlotBlobs((prev) => {
           const next = [...prev];
-          uploadedResults.forEach(({ idx }) => {
+          uploadedSlots.forEach(({ idx }) => {
             next[idx] = null;
           });
           return next;
         });
 
-        // Remap foto varian jika sebelumnya memilih foto pratinjau galeri yang baru saja diunggah
+        // Remap foto varian jika memilih foto pratinjau galeri yang baru diunggah / base64 lama
         if (urlMap.size > 0) {
           finalVariants = cleanedVariants.map((variant) => {
             if (!variant.image_url) return variant;
-            const mappedUrl = urlMap.get(variant.image_url);
+            const mappedUrl = urlMap.get(variant.image_url.trim());
             return mappedUrl ? { ...variant, image_url: mappedUrl } : variant;
           });
+          setVariants(finalVariants);
         }
       } catch (err: unknown) {
         const message =
@@ -680,10 +714,23 @@ export const ProductForm: React.FC<ProductFormProps> = ({
       }
     }
 
+    // Pastikan tidak ada blob: atau data:image/ tersisa sebelum disimpan ke database
     const cleanedImages = finalSlots
       .map((url) => url.trim())
-      .filter((url) => url.length > 0)
+      .filter(
+        (url) =>
+          url.length > 0 && !isTemporaryBlobUrl(url) && !isBase64DataImageUrl(url)
+      )
       .slice(0, MAX_PRODUCT_IMAGES);
+
+    finalVariants = finalVariants.map((variant) => {
+      const vUrl = variant.image_url?.trim() || '';
+      if (!vUrl || isTemporaryBlobUrl(vUrl) || isBase64DataImageUrl(vUrl)) {
+        const { image_url: _removed, ...rest } = variant;
+        return rest;
+      }
+      return { ...variant, image_url: vUrl };
+    });
 
     const matchedCategory = categoryOptions.find(
       (c) => c.name.toLowerCase() === category.toLowerCase()
@@ -868,11 +915,16 @@ export const ProductForm: React.FC<ProductFormProps> = ({
                   {/* Optional Direct Image URL Input */}
                   <input
                     type="text"
-                    value={currentUrl}
+                    value={isTemporaryBlobUrl(currentUrl) ? '' : currentUrl}
+                    readOnly={Boolean(slotBlobs[idx])}
                     onChange={(e) => handleSlotUrlChange(idx, e.target.value)}
                     aria-label={`URL ${slotLabel}`}
-                    placeholder="Atau tempel URL foto..."
-                    className="w-full h-8 px-2 rounded-md bg-[#0B0E14] border border-white/10 text-[11px] text-slate-300 placeholder:text-slate-600 focus:outline-none focus:border-[#38BDF8]"
+                    placeholder={
+                      slotBlobs[idx]
+                        ? 'Foto WebP siap diunggah ke Storage...'
+                        : 'Atau tempel URL foto HTTPS...'
+                    }
+                    className="w-full h-8 px-2 rounded-md bg-[#0B0E14] border border-white/10 text-[11px] text-slate-300 placeholder:text-slate-600 focus:outline-none focus:border-[#38BDF8] read-only:text-emerald-300/80"
                   />
                 </div>
               );

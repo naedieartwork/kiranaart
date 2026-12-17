@@ -7,7 +7,8 @@ export interface CompressImageOptions {
 export interface CompressedImageResult {
   blob: Blob;
   file: File;
-  dataUrl: string;
+  /** URL objek sementara (blob:...) hanya untuk pratinjau UI sebelum diunggah ke Supabase Storage */
+  previewUrl: string;
   originalSize: number;
   compressedSize: number;
   mimeType: 'image/webp' | 'image/jpeg';
@@ -47,21 +48,6 @@ function loadImageElement(src: string): Promise<HTMLImageElement> {
   });
 }
 
-function readFileAsDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        resolve(reader.result);
-      } else {
-        reject(new Error('Gagal membaca berkas gambar.'));
-      }
-    };
-    reader.onerror = () => reject(new Error('Gagal membaca berkas gambar dari perangkat.'));
-    reader.readAsDataURL(file);
-  });
-}
-
 function canvasToBlobAsync(
   canvas: HTMLCanvasElement,
   mimeType: 'image/webp' | 'image/jpeg',
@@ -77,21 +63,6 @@ function canvasToBlobAsync(
     } catch {
       resolve(null);
     }
-  });
-}
-
-export function blobToDataUrl(blob: Blob): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        resolve(reader.result);
-      } else {
-        reject(new Error('Gagal mengonversi hasil kompresi gambar.'));
-      }
-    };
-    reader.onerror = () => reject(new Error('Gagal memproses pratinjau gambar terkompresi.'));
-    reader.readAsDataURL(blob);
   });
 }
 
@@ -111,84 +82,82 @@ interface InternalWebPOutput {
   height: number;
 }
 
-async function renderCompressedWebPInternal(
-  file: File,
+async function renderImageElementToCompressedWebP(
+  img: HTMLImageElement,
   maxDimension = 1080,
   quality = 0.82
 ): Promise<InternalWebPOutput> {
-  if (!file) {
+  const originalWidth = img.naturalWidth || img.width;
+  const originalHeight = img.naturalHeight || img.height;
+
+  if (!originalWidth || !originalHeight) {
+    throw new Error('Dimensi gambar tidak terbaca. Silakan coba berkas foto lain.');
+  }
+
+  const largestSide = Math.max(originalWidth, originalHeight);
+  let targetWidth = originalWidth;
+  let targetHeight = originalHeight;
+
+  if (largestSide > maxDimension) {
+    const scale = maxDimension / largestSide;
+    targetWidth = Math.max(1, Math.round(originalWidth * scale));
+    targetHeight = Math.max(1, Math.round(originalHeight * scale));
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = targetWidth;
+  canvas.height = targetHeight;
+
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Peramban tidak mendukung pemrosesan kanvas gambar.');
+  }
+
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
+
+  // Konversi utama ke WebP agar ukuran file jauh lebih ringan (~100-150 KB)
+  let selectedMimeType: 'image/webp' | 'image/jpeg' = 'image/webp';
+  let outputBlob = await canvasToBlobAsync(canvas, 'image/webp', quality);
+
+  // Fallback ke JPEG jika browser tidak mendukung encoding WebP
+  if (!outputBlob || outputBlob.type !== 'image/webp') {
+    selectedMimeType = 'image/jpeg';
+    outputBlob = await canvasToBlobAsync(canvas, 'image/jpeg', quality);
+  }
+
+  if (!outputBlob) {
+    throw new Error('Gagal menghasilkan berkas gambar terkompresi.');
+  }
+
+  return {
+    blob: outputBlob,
+    mimeType: selectedMimeType,
+    width: targetWidth,
+    height: targetHeight,
+  };
+}
+
+async function renderCompressedWebPInternal(
+  fileOrBlob: File | Blob,
+  maxDimension = 1080,
+  quality = 0.82
+): Promise<InternalWebPOutput> {
+  if (!fileOrBlob) {
     throw new Error('Tidak ada berkas gambar yang dipilih.');
   }
 
-  if (!file.type.startsWith('image/')) {
+  if (fileOrBlob instanceof File && fileOrBlob.type && !fileOrBlob.type.startsWith('image/')) {
     throw new Error('Format berkas tidak valid. Harap pilih berkas gambar (JPG, PNG, atau WebP).');
   }
 
-  let objectUrl: string | null = null;
+  const objectUrl = URL.createObjectURL(fileOrBlob);
   try {
-    let imageSource: string;
-    if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
-      objectUrl = URL.createObjectURL(file);
-      imageSource = objectUrl;
-    } else {
-      imageSource = await readFileAsDataUrl(file);
-    }
-
-    const img = await loadImageElement(imageSource);
-    const originalWidth = img.naturalWidth || img.width;
-    const originalHeight = img.naturalHeight || img.height;
-
-    if (!originalWidth || !originalHeight) {
-      throw new Error('Dimensi gambar tidak terbaca. Silakan coba berkas foto lain.');
-    }
-
-    const largestSide = Math.max(originalWidth, originalHeight);
-    let targetWidth = originalWidth;
-    let targetHeight = originalHeight;
-
-    if (largestSide > maxDimension) {
-      const scale = maxDimension / largestSide;
-      targetWidth = Math.max(1, Math.round(originalWidth * scale));
-      targetHeight = Math.max(1, Math.round(originalHeight * scale));
-    }
-
-    const canvas = document.createElement('canvas');
-    canvas.width = targetWidth;
-    canvas.height = targetHeight;
-
-    const ctx = canvas.getContext('2d');
-    if (!ctx) {
-      throw new Error('Peramban tidak mendukung pemrosesan kanvas gambar.');
-    }
-
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
-
-    // Konversi utama ke WebP agar ukuran file jauh lebih ringan (~100-150 KB)
-    let selectedMimeType: 'image/webp' | 'image/jpeg' = 'image/webp';
-    let outputBlob = await canvasToBlobAsync(canvas, 'image/webp', quality);
-
-    // Fallback ke JPEG jika browser tidak mendukung encoding WebP
-    if (!outputBlob || outputBlob.type !== 'image/webp') {
-      selectedMimeType = 'image/jpeg';
-      outputBlob = await canvasToBlobAsync(canvas, 'image/jpeg', quality);
-    }
-
-    if (!outputBlob) {
-      throw new Error('Gagal menghasilkan berkas gambar terkompresi.');
-    }
-
-    return {
-      blob: outputBlob,
-      mimeType: selectedMimeType,
-      width: targetWidth,
-      height: targetHeight,
-    };
+    const img = await loadImageElement(objectUrl);
+    return await renderImageElementToCompressedWebP(img, maxDimension, quality);
   } finally {
-    if (objectUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
-      URL.revokeObjectURL(objectUrl);
-    }
+    URL.revokeObjectURL(objectUrl);
   }
 }
 
@@ -198,11 +167,29 @@ async function renderCompressedWebPInternal(
  * - Kualitas WebP default: 0.82 (menghasilkan ukuran ~100–150 KB yang tajam & cepat diunggah).
  */
 export async function compressImageToWebP(
-  file: File,
+  fileOrBlob: File | Blob,
   maxDimension = 1080,
   quality = 0.82
 ): Promise<Blob> {
-  const result = await renderCompressedWebPInternal(file, maxDimension, quality);
+  const result = await renderCompressedWebPInternal(fileOrBlob, maxDimension, quality);
+  return result.blob;
+}
+
+/**
+ * Mengonversi URL gambar lama berformat data URI base64 (data:image/...)
+ * menjadi Blob WebP terkompresi (maks. 1080px, kualitas 0.82) untuk migrasi ke Supabase Storage.
+ */
+export async function convertDataImageUrlToWebPBlob(
+  dataUrl: string,
+  maxDimension = 1080,
+  quality = 0.82
+): Promise<Blob> {
+  const trimmed = (dataUrl || '').trim();
+  if (!trimmed.toLowerCase().startsWith('data:image/')) {
+    throw new Error('Sumber bukan data URI gambar base64 yang valid.');
+  }
+  const img = await loadImageElement(trimmed);
+  const result = await renderImageElementToCompressedWebP(img, maxDimension, quality);
   return result.blob;
 }
 
@@ -261,7 +248,8 @@ export async function cropImageToFile(
 
 /**
  * Mengompres dan menyesuaikan ukuran gambar di sisi browser menjadi WebP (maks. 1080px, kualitas 0.82),
- * mengembalikan Blob, File siap unggah ke Supabase Storage, serta Data URL pratinjau beserta metrik ukuran.
+ * mengembalikan Blob, File siap unggah ke Supabase Storage, serta Object URL sementara (blob:...) untuk pratinjau UI.
+ * Tidak lagi menggunakan FileReader.readAsDataURL / base64.
  */
 export async function compressImageFile(
   file: File,
@@ -276,7 +264,7 @@ export async function compressImageFile(
     quality
   );
 
-  const dataUrl = await blobToDataUrl(blob);
+  const previewUrl = URL.createObjectURL(blob);
   const compressedFile = new File(
     [blob],
     buildCompressedFileName(file.name, mimeType),
@@ -289,7 +277,7 @@ export async function compressImageFile(
   return {
     blob,
     file: compressedFile,
-    dataUrl,
+    previewUrl,
     originalSize: file.size,
     compressedSize: blob.size,
     mimeType,

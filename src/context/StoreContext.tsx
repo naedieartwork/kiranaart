@@ -1,6 +1,12 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { catalogService } from '../services/catalogService';
-import { isSupabaseConfigured, supabase } from '../services/supabaseClient';
+import {
+  isBase64DataImageUrl,
+  isSupabaseConfigured,
+  isTemporaryBlobUrl,
+  supabase,
+  uploadImageToKiranaMedia,
+} from '../services/supabaseClient';
 import {
   AvailabilityType,
   BANNER_CATEGORIES,
@@ -31,6 +37,7 @@ import {
   slugifyCategory,
 } from '../utils/categoryHelpers';
 import { createId, normalizeWhatsAppNumber } from '../utils/formatters';
+import { convertDataImageUrlToWebPBlob } from '../utils/imageCompression';
 import { getLowestVariantPrice, normalizeProductVariants } from '../utils/variantHelpers';
 
 const CART_STORAGE_KEY = 'kirana_art_cart_v1';
@@ -234,6 +241,14 @@ interface StoreContextValue {
   toggleBannerSlideActive: (id: string) => Promise<void>;
   deleteBannerSlide: (id: string) => Promise<void>;
   clearBannerSlides: () => Promise<void>;
+  migrateLegacyBase64MediaToStorage: () => Promise<{
+    ok: boolean;
+    migratedImagesCount: number;
+    updatedProductsCount: number;
+    updatedBannersCount: number;
+    failedCount: number;
+    message: string;
+  }>;
   updateSettings: (next: StoreSettings) => void;
   siteHeroSettings: SiteHeroSettings;
   isLoadingSiteHero: boolean;
@@ -1879,10 +1894,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const buildSupabaseProductPayload = useCallback(
     (input: ProductInput) => {
-      const variants = normalizeProductVariants(input.variants).map((v) => ({
-        ...v,
-        stock: input.availabilityType === 'ready_stock' ? Math.max(0, v.stock) : 0,
-      }));
+      const variants = normalizeProductVariants(input.variants).map((v) => {
+        const cleanVarImg =
+          v.image_url && !isTemporaryBlobUrl(v.image_url) ? v.image_url.trim() : '';
+        return {
+          ...v,
+          ...(cleanVarImg ? { image_url: cleanVarImg } : { image_url: undefined }),
+          stock: input.availabilityType === 'ready_stock' ? Math.max(0, v.stock) : 0,
+        };
+      });
       const lowestPrice = getLowestVariantPrice(variants);
       const finalPrice =
         lowestPrice !== null ? lowestPrice : Math.max(0, Number(input.price) || 0);
@@ -1893,7 +1913,13 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             : Math.max(0, Number(input.stock) || 0)
           : 0;
       const cleanedImages = input.images
-        .filter((img) => typeof img === 'string' && img.trim().length > 0)
+        .filter(
+          (img) =>
+            typeof img === 'string' &&
+            img.trim().length > 0 &&
+            !isTemporaryBlobUrl(img)
+        )
+        .map((img) => img.trim())
         .slice(0, MAX_PRODUCT_IMAGES);
       const resolvedSlug = resolveCategorySlug(input.category, input.categorySlug);
 
@@ -2242,12 +2268,20 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     async (
       input: EventBannerSlideInput
     ): Promise<{ ok: boolean; slide?: EventBannerSlide; message?: string }> => {
+      const cleanImageUrl = input.imageUrl.trim();
+      if (isTemporaryBlobUrl(cleanImageUrl) || isBase64DataImageUrl(cleanImageUrl)) {
+        const msg =
+          'Foto banner harus berupa URL publik Storage (bukan base64 atau blob sementara).';
+        showToast(msg, 'warning');
+        return { ok: false, message: msg };
+      }
+
       const payload = {
         category: mapBannerCategory(input.category),
         title: input.title.trim(),
         description: input.description.trim(),
         location_or_date: input.locationOrDate?.trim() || '',
-        image_url: input.imageUrl.trim(),
+        image_url: cleanImageUrl,
         is_active: Boolean(input.isActive),
       };
 
@@ -2292,6 +2326,14 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       id: string,
       input: EventBannerSlideInput
     ): Promise<{ ok: boolean; message?: string }> => {
+      const cleanImageUrl = input.imageUrl.trim();
+      if (isTemporaryBlobUrl(cleanImageUrl) || isBase64DataImageUrl(cleanImageUrl)) {
+        const msg =
+          'Foto banner harus berupa URL publik Storage (bukan base64 atau blob sementara).';
+        showToast(msg, 'warning');
+        return { ok: false, message: msg };
+      }
+
       try {
         const { error } = await supabase
           .from('home_banners')
@@ -2300,7 +2342,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             title: input.title.trim(),
             description: input.description.trim(),
             location_or_date: input.locationOrDate?.trim() || '',
-            image_url: input.imageUrl.trim(),
+            image_url: cleanImageUrl,
             is_active: Boolean(input.isActive),
             updated_at: new Date().toISOString(),
           })
@@ -2391,6 +2433,198 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       showToast('Gagal mengosongkan slide banner di Supabase', 'warning');
     }
   }, [bannerSlides, fetchBanners, showToast]);
+
+  const migrateLegacyBase64MediaToStorage = useCallback(async () => {
+    if (!isSupabaseConfigured) {
+      const msg = 'Konfigurasi Supabase belum aktif. Migrasi membutuhkan bucket kirana-media.';
+      showToast(msg, 'warning');
+      return {
+        ok: false,
+        migratedImagesCount: 0,
+        updatedProductsCount: 0,
+        updatedBannersCount: 0,
+        failedCount: 0,
+        message: msg,
+      };
+    }
+
+    try {
+      const [productsRes, bannersRes] = await Promise.all([
+        supabase.from('products').select('id, images, variants'),
+        supabase.from('home_banners').select('id, image_url'),
+      ]);
+
+      if (productsRes.error) {
+        throw new Error(`Gagal membaca tabel products: ${productsRes.error.message}`);
+      }
+      if (bannersRes.error) {
+        throw new Error(`Gagal membaca tabel home_banners: ${bannersRes.error.message}`);
+      }
+
+      const productRows = Array.isArray(productsRes.data) ? productsRes.data : [];
+      const bannerRows = Array.isArray(bannersRes.data) ? bannersRes.data : [];
+
+      const uniqueLegacyTasks = new Map<string, 'products' | 'variants' | 'banners'>();
+
+      for (const row of productRows) {
+        const imgs = Array.isArray(row.images) ? row.images : [];
+        imgs.forEach((img: unknown) => {
+          if (typeof img === 'string' && isBase64DataImageUrl(img)) {
+            uniqueLegacyTasks.set(img.trim(), 'products');
+          }
+        });
+        const vars = normalizeProductVariants(row.variants);
+        vars.forEach((v) => {
+          if (v.image_url && isBase64DataImageUrl(v.image_url)) {
+            if (!uniqueLegacyTasks.has(v.image_url.trim())) {
+              uniqueLegacyTasks.set(v.image_url.trim(), 'variants');
+            }
+          }
+        });
+      }
+
+      for (const row of bannerRows) {
+        if (typeof row.image_url === 'string' && isBase64DataImageUrl(row.image_url)) {
+          uniqueLegacyTasks.set(row.image_url.trim(), 'banners');
+        }
+      }
+
+      if (uniqueLegacyTasks.size === 0) {
+        const msg = 'Seluruh foto produk & banner sudah tersimpan sebagai URL publik di Storage.';
+        showToast(msg, 'info');
+        return {
+          ok: true,
+          migratedImagesCount: 0,
+          updatedProductsCount: 0,
+          updatedBannersCount: 0,
+          failedCount: 0,
+          message: msg,
+        };
+      }
+
+      const entries = Array.from(uniqueLegacyTasks.entries());
+      const uploadedUrlMap = new Map<string, string>();
+      let failedCount = 0;
+
+      // Unggah paralel dalam batch 4 agar cepat dan stabil
+      const BATCH_SIZE = 4;
+      for (let i = 0; i < entries.length; i += BATCH_SIZE) {
+        const chunk = entries.slice(i, i + BATCH_SIZE);
+        await Promise.all(
+          chunk.map(async ([dataUrl, folder]) => {
+            try {
+              const webpBlob = await convertDataImageUrlToWebPBlob(dataUrl, 1080, 0.82);
+              const publicUrl = await uploadImageToKiranaMedia(webpBlob, folder);
+              uploadedUrlMap.set(dataUrl, publicUrl);
+            } catch {
+              failedCount += 1;
+            }
+          })
+        );
+      }
+
+      let updatedProductsCount = 0;
+      let updatedBannersCount = 0;
+      const nowIso = new Date().toISOString();
+
+      await Promise.all(
+        productRows.map(async (row) => {
+          const origImgs = Array.isArray(row.images) ? row.images : [];
+          let changed = false;
+          const nextImgs = origImgs.map((img: unknown) => {
+            if (typeof img === 'string') {
+              const replacement = uploadedUrlMap.get(img.trim());
+              if (replacement) {
+                changed = true;
+                return replacement;
+              }
+            }
+            return img;
+          });
+
+          const origVars = normalizeProductVariants(row.variants);
+          const nextVars = origVars.map((v) => {
+            if (v.image_url) {
+              const replacement = uploadedUrlMap.get(v.image_url.trim());
+              if (replacement) {
+                changed = true;
+                return { ...v, image_url: replacement };
+              }
+            }
+            return v;
+          });
+
+          if (!changed) return;
+
+          const { error: updErr } = await supabase
+            .from('products')
+            .update({
+              images: nextImgs,
+              variants: nextVars,
+              updated_at: nowIso,
+            })
+            .eq('id', row.id);
+
+          if (!updErr) {
+            updatedProductsCount += 1;
+          } else {
+            failedCount += 1;
+          }
+        })
+      );
+
+      await Promise.all(
+        bannerRows.map(async (row) => {
+          if (typeof row.image_url !== 'string') return;
+          const replacement = uploadedUrlMap.get(row.image_url.trim());
+          if (!replacement) return;
+
+          const { error: updErr } = await supabase
+            .from('home_banners')
+            .update({
+              image_url: replacement,
+              updated_at: nowIso,
+            })
+            .eq('id', row.id);
+
+          if (!updErr) {
+            updatedBannersCount += 1;
+          } else {
+            failedCount += 1;
+          }
+        })
+      );
+
+      await Promise.all([fetchProducts(), fetchBanners()]);
+
+      const migratedImagesCount = uploadedUrlMap.size;
+      const msg =
+        failedCount === 0
+          ? `${migratedImagesCount} foto base64 berhasil dioptimalkan ke Storage (${updatedProductsCount} produk, ${updatedBannersCount} banner diperbarui).`
+          : `${migratedImagesCount} foto berhasil diunggah ke Storage, namun ${failedCount} item gagal diproses.`;
+
+      showToast(msg, failedCount === 0 ? 'success' : 'warning');
+      return {
+        ok: failedCount === 0,
+        migratedImagesCount,
+        updatedProductsCount,
+        updatedBannersCount,
+        failedCount,
+        message: msg,
+      };
+    } catch (err: any) {
+      const msg = err?.message || 'Gagal mengoptimalkan foto lama ke Supabase Storage.';
+      showToast(msg, 'warning');
+      return {
+        ok: false,
+        migratedImagesCount: 0,
+        updatedProductsCount: 0,
+        updatedBannersCount: 0,
+        failedCount: 1,
+        message: msg,
+      };
+    }
+  }, [fetchBanners, fetchProducts, showToast]);
 
   const updateSettings = useCallback(
     (next: StoreSettings) => {
@@ -2792,6 +3026,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     toggleBannerSlideActive,
     deleteBannerSlide,
     clearBannerSlides,
+    migrateLegacyBase64MediaToStorage,
     updateSettings,
     addToCart,
     updateCartItemQuantity,

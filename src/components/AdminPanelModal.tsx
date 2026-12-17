@@ -50,6 +50,7 @@ import {
   FileText,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import { isBase64DataImageUrl } from '../services/supabaseClient';
 import {
   AvailabilityType,
   CategoryInput,
@@ -149,6 +150,7 @@ export const AdminPanelModal: React.FC = () => {
     toggleBannerSlideActive,
     deleteBannerSlide,
     clearBannerSlides,
+    migrateLegacyBase64MediaToStorage,
     updateSettings,
     updateOrderDraftStatus,
     deleteOrderDraft,
@@ -186,6 +188,11 @@ export const AdminPanelModal: React.FC = () => {
   const [productSearch, setProductSearch] = useState('');
   const [productCategoryFilter, setProductCategoryFilter] = useState<'Semua' | ProductCategory>('Semua');
   const [confirmDeleteProductId, setConfirmDeleteProductId] = useState<string | null>(null);
+  const [isMigratingLegacyMedia, setIsMigratingLegacyMedia] = useState(false);
+  const [legacyMigrationResult, setLegacyMigrationResult] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
 
   // State mode tampilan daftar produk ('list' | 'grid') tersimpan di localStorage
   const [productViewMode, setProductViewMode] = useState<'list' | 'grid'>(() => {
@@ -557,6 +564,48 @@ export const AdminPanelModal: React.FC = () => {
       return true;
     });
   }, [managedUsers, accountRoleFilter, accountSearchQuery]);
+
+  // Hitung sisa foto base64 lama (data:image/...) pada produk & banner
+  const legacyBase64Stats = useMemo(() => {
+    let productImagesCount = 0;
+    let variantImagesCount = 0;
+    let bannerImagesCount = 0;
+
+    for (const prod of products) {
+      for (const img of prod.images) {
+        if (isBase64DataImageUrl(img)) productImagesCount += 1;
+      }
+      for (const variant of normalizeProductVariants(prod.variants)) {
+        if (isBase64DataImageUrl(variant.image_url)) variantImagesCount += 1;
+      }
+    }
+
+    for (const slide of bannerSlides) {
+      if (isBase64DataImageUrl(slide.imageUrl)) bannerImagesCount += 1;
+    }
+
+    return {
+      productImagesCount,
+      variantImagesCount,
+      bannerImagesCount,
+      totalImages: productImagesCount + variantImagesCount + bannerImagesCount,
+    };
+  }, [products, bannerSlides]);
+
+  const handleRunLegacyMediaMigration = async () => {
+    if (isMigratingLegacyMedia) return;
+    setIsMigratingLegacyMedia(true);
+    setLegacyMigrationResult(null);
+    try {
+      const res = await migrateLegacyBase64MediaToStorage();
+      setLegacyMigrationResult({
+        ok: res.ok,
+        message: res.message,
+      });
+    } finally {
+      setIsMigratingLegacyMedia(false);
+    }
+  };
 
   if (!isAdminPanelOpen || !isAdminAuthenticated) return null;
 
@@ -1593,6 +1642,39 @@ export const AdminPanelModal: React.FC = () => {
                     </button>
                   </div>
                 </div>
+
+                {legacyBase64Stats.totalImages > 0 && (
+                  <div className="p-3.5 rounded-xl bg-[#0F1422] border border-[#38BDF8]/35 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <Images className="w-4 h-4 text-[#38BDF8] shrink-0 mt-0.5" />
+                      <div className="text-xs text-slate-300 leading-relaxed">
+                        <span className="font-semibold text-slate-100">
+                          Terdeteksi {legacyBase64Stats.totalImages} foto lama format base64
+                        </span>{' '}
+                        (tetap tampil sementara). Pindahkan ke Supabase Storage{' '}
+                        <span className="font-mono text-[#38BDF8]">kirana-media</span> agar muat katalog lebih cepat.
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleRunLegacyMediaMigration()}
+                      disabled={isMigratingLegacyMedia}
+                      className="h-9 px-3.5 rounded-lg bg-[#38BDF8] hover:bg-sky-300 disabled:opacity-60 text-[#0B0E14] text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors shrink-0 whitespace-nowrap"
+                    >
+                      {isMigratingLegacyMedia ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          <span>Mengoptimalkan...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Images className="w-3.5 h-3.5" />
+                          <span>Optimalkan Foto Lama ke Storage</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                )}
 
                 {productsError && (
                   <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-start gap-2.5 text-xs text-amber-200">
@@ -3178,9 +3260,76 @@ export const AdminPanelModal: React.FC = () => {
                       Pusat Utilitas Database Katalog
                     </h3>
                     <p className="text-xs text-slate-300 mt-0.5 leading-relaxed">
-                      Kelola pembersihan menyeluruh untuk daftar produk maupun slide banner yang tersimpan di database Supabase Kirana Art.
+                      Kelola optimasi penyimpanan foto ke bucket Storage maupun pembersihan menyeluruh untuk daftar produk dan slide banner di Supabase Kirana Art.
                     </p>
                   </div>
+                </div>
+
+                {/* Kartu Migrasi Foto Base64 Lama -> Supabase Storage kirana-media */}
+                <div className="p-4 rounded-xl bg-[#0F1422] border border-[#38BDF8]/30 space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      <div className="w-8 h-8 rounded-lg bg-[#38BDF8]/15 border border-[#38BDF8]/30 text-[#38BDF8] flex items-center justify-center shrink-0 mt-0.5">
+                        <Images className="w-4 h-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <h4 className="text-sm font-semibold text-slate-100">
+                          Optimalkan Foto Lama ke Storage
+                        </h4>
+                        <p className="text-xs text-slate-400 mt-0.5 leading-relaxed">
+                          Mengonversi gambar lama berformat base64 (<code className="text-[#38BDF8]">data:image/...</code>) di tabel <code className="text-slate-300">products</code> dan <code className="text-slate-300">home_banners</code> menjadi WebP dan mengunggahnya ke bucket <code className="text-[#EAB308]">kirana-media</code>.
+                        </p>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleRunLegacyMediaMigration()}
+                      disabled={isMigratingLegacyMedia}
+                      className="h-10 px-4 rounded-lg bg-[#38BDF8] hover:bg-sky-300 disabled:opacity-60 text-[#0B0E14] text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors shrink-0 whitespace-nowrap"
+                    >
+                      {isMigratingLegacyMedia ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          <span>Mengoptimalkan...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Images className="w-3.5 h-3.5" />
+                          <span>Optimalkan Foto Lama ke Storage</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-300 tabular-nums pt-2 border-t border-white/[0.06]">
+                    <span>
+                      Status saat ini:{' '}
+                      <strong className={legacyBase64Stats.totalImages > 0 ? 'text-[#EAB308]' : 'text-emerald-300'}>
+                        {legacyBase64Stats.totalImages > 0
+                          ? `${legacyBase64Stats.totalImages} foto base64 ditemukan`
+                          : 'Semua foto sudah di Storage'}
+                      </strong>
+                    </span>
+                    {legacyBase64Stats.totalImages > 0 && (
+                      <span className="text-slate-400">
+                        ({legacyBase64Stats.productImagesCount} galeri produk · {legacyBase64Stats.variantImagesCount} varian · {legacyBase64Stats.bannerImagesCount} banner)
+                      </span>
+                    )}
+                  </div>
+
+                  {legacyMigrationResult && (
+                    <div
+                      className={`p-3 rounded-lg border text-xs flex items-start gap-2 ${
+                        legacyMigrationResult.ok
+                          ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+                          : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                      }`}
+                    >
+                      <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                      <span>{legacyMigrationResult.message}</span>
+                    </div>
+                  )}
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
